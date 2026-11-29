@@ -1,0 +1,508 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Blooming Lotus</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden}
+  canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<script>
+
+const TAU = Math.PI * 2;
+const cv = document.getElementById('gl');
+const gl = cv.getContext('webgl', { antialias: true, alpha: false, preserveDrawingBuffer: true });
+
+let _s = 20261110;
+function rand() { _s = (_s * 1664525 + 1013904223) >>> 0; return _s / 4294967296; }
+const rnd = (a, b) => a + rand() * (b - a);
+const clamp = (x, a = 0, b = 1) => x < a ? a : x > b ? b : x;
+const smooth = (a, b, x) => { x = clamp((x - a) / (b - a)); return x * x * (3 - 2 * x); };
+const mix3 = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+const norm = v => { const l = Math.hypot(v[0], v[1], v[2]) || 1; return [v[0] / l, v[1] / l, v[2] / l]; };
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const LIGHT = norm([-0.32, 0.65, 0.70]);
+
+// Vertex layout (17 floats = 68 bytes):
+// aPos(3), aCol(3), aVec(3), aSF(2: seed, tip), aMeta(3: az, maxAngle, delay), aPivot(3: px, py, pz)
+const PTS = [], HAIR = [];
+const ZERO3 = [0, 0, 0];
+function put(arr, p, c, v, seed, tip, meta = ZERO3, pivot = ZERO3) {
+  arr.push(
+    p[0], p[1], p[2],
+    c[0], c[1], c[2],
+    v[0], v[1], v[2],
+    seed, tip,
+    meta[0], meta[1], meta[2],
+    pivot[0], pivot[1], pivot[2]
+  );
+}
+
+const C = {
+  cream:    [1.00, 0.96, 0.84],
+  white:    [1.00, 0.93, 0.96],
+  blush:    [0.98, 0.68, 0.80],
+  rose:     [0.95, 0.34, 0.58],
+  magenta:  [0.78, 0.09, 0.36],
+  sepalG:   [0.24, 0.48, 0.20],
+  sepalTip: [0.76, 0.26, 0.44],
+  podBase:  [0.62, 0.66, 0.18],
+  podTop:   [0.94, 0.84, 0.24],
+  seedDot:  [0.36, 0.26, 0.06],
+  stamen0:  [0.98, 0.80, 0.16],
+  stamen1:  [1.00, 0.96, 0.52],
+  stemD:    [0.09, 0.25, 0.10],
+  stemL:    [0.26, 0.48, 0.20],
+  padD:     [0.06, 0.20, 0.10],
+  padL:     [0.18, 0.38, 0.18],
+  seaDeep:  [0.01, 0.06, 0.17],
+  seaMid:   [0.04, 0.20, 0.38],
+  seaCrest: [0.22, 0.56, 0.78],
+  seaFoam:  [0.76, 0.91, 1.00],
+  seaPink:  [0.62, 0.24, 0.44],
+};
+
+// Build a cupped, boat-shaped lotus petal in its CLOSED BUD pose (standing around +Y)
+// The vertex shader smoothly rotates each petal outward around `pivot` along azimuth `az`
+function addLotusPetal(pivot, o, nPts, nHair) {
+  const ca = Math.cos(o.az), sa = Math.sin(o.az);
+  const tx = -sa, tz = ca;
+
+  const widthAt = u => {
+    const cu = clamp(u, 0, 1);
+    return o.W * Math.pow(Math.sin(Math.PI * Math.pow(cu, 0.72)), 0.76);
+  };
+
+  function posLocal(u, v) {
+    const uc = clamp(u, 0, 1);
+    const w = widthAt(uc);
+    const belly = Math.sin(Math.PI * Math.pow(uc, 0.78));
+    const rSpine = o.r0 + o.bulge * belly + o.flare * uc * uc;
+    const ySpine = o.L * Math.pow(uc, 0.94);
+
+    const cup = -o.cup * w * (v * v) * (0.4 + 0.6 * Math.sin(Math.PI * uc));
+    const keel = 0.06 * w * Math.exp(-(v * v) / 0.05) * Math.sin(Math.PI * uc);
+    const wave = o.ruf * w * Math.sin(uc * 14.0 + o.ph) * v * v * smooth(0.2, 0.85, uc);
+
+    const r = rSpine + cup + keel + wave;
+    const s = v * w;
+    return [
+      pivot[0] + ca * r + tx * s,
+      pivot[1] + ySpine,
+      pivot[2] + sa * r + tz * s,
+    ];
+  }
+
+  const meta = [o.az, o.openAngle, o.delay];
+
+  for (let i = 0; i < nPts; i++) {
+    const u = Math.pow(rand(), 0.84), v = rnd(-1, 1), av = Math.abs(v);
+    const e = 0.005;
+    const P = posLocal(u, v);
+    const Pu = posLocal(Math.min(1, u + e), v);
+    const Pv = posLocal(u, Math.min(1, v + e));
+    let n = norm(cross(
+      [Pu[0] - P[0], Pu[1] - P[1], Pu[2] - P[2]],
+      [Pv[0] - P[0], Pv[1] - P[1], Pv[2] - P[2]]
+    ));
+    if (n[0] * ca + n[2] * sa < 0) n = [-n[0], -n[1], -n[2]];
+
+    let c;
+    if (o.sepal) {
+      c = mix3(C.sepalG, C.stemL, 0.35 * (1 - u));
+      c = mix3(c, C.sepalTip, smooth(0.45, 0.95, u) * 0.75 + smooth(0.75, 1.0, av) * 0.45);
+    } else {
+      c = mix3(C.cream, C.white, smooth(0.05, 0.32, u));
+      c = mix3(c, C.blush, smooth(0.25, 0.72, u));
+      c = mix3(c, C.rose, smooth(0.55, 0.94, u) * (0.65 + 0.35 * av));
+      c = mix3(c, C.magenta, smooth(0.78, 1.0, u) * 0.72);
+      const veins = 0.5 + 0.5 * Math.sin(v * 26.0);
+      c = mix3(c, C.rose, veins * 0.16 * smooth(0.25, 0.9, u));
+      c = mix3(c, C.white, smooth(0.84, 1.0, av) * 0.35 * (1 - 0.5 * u));
+      if (o.innerGlow > 0) c = mix3(c, C.cream, o.innerGlow * (1 - smooth(0.1, 0.65, u)));
+    }
+
+    const diff = Math.max(0, n[0] * LIGHT[0] + n[1] * LIGHT[1] + n[2] * LIGHT[2]);
+    let sh = (0.44 + 0.72 * diff) * (0.65 + 0.35 * smooth(0, 0.25, u)) * (0.88 + 0.24 * rand());
+    if (rand() < 0.035) sh *= 1.42;
+    c = [Math.min(1, c[0] * sh), Math.min(1, c[1] * sh), Math.min(1, c[2] * sh)];
+    put(PTS, P, c, ZERO3, rand(), 0, meta, pivot);
+  }
+
+  for (let i = 0; i < nHair; i++) {
+    const u = 0.14 + 0.86 * Math.pow(rand(), 0.8), v = rand() < 0.5 ? -1 : 1;
+    const P = posLocal(u, v);
+    const Q = posLocal(Math.min(1.0, u + 0.03), v * 1.15);
+    let d = norm([Q[0] - P[0], Q[1] - P[1], Q[2] - P[2]]);
+    d = norm([d[0] + ca * 0.35 + rnd(-0.3, 0.3), d[1] + rnd(-0.2, 0.35), d[2] + sa * 0.35 + rnd(-0.3, 0.3)]);
+    const len = o.L * rnd(0.022, 0.058) * (rand() < 0.08 ? 1.9 : 1);
+    const V = d.map(x => x * len);
+    const base = o.sepal ? [0.55, 0.72, 0.45] : mix3(C.blush, C.rose, u * 0.7);
+    const tip = [1.0, 0.94, 0.97];
+    const seed = rand();
+    put(HAIR, P, base, V, seed, 0, meta, pivot);
+    put(HAIR, P, tip, V, seed, 1, meta, pivot);
+  }
+}
+
+// Golden lotus seed pod (receptacle) + halo of unfolding golden stamens
+function addLotusHeart(pivot, scale, delayBase) {
+  const hPod = 0.26 * scale, rBot = 0.06 * scale, rTop = 0.20 * scale;
+  for (let i = 0; i < 3600; i++) {
+    const isTop = rand() < 0.45;
+    let p, c, n;
+    if (isTop) {
+      const r = rTop * Math.sqrt(rand()), th = rnd(0, TAU);
+      p = [pivot[0] + Math.cos(th) * r, pivot[1] + hPod + rnd(-0.008, 0.008) * scale, pivot[2] + Math.sin(th) * r];
+      n = [0, 1, 0];
+      c = mix3(C.podTop, C.stamen1, 0.25 * (1 - r / rTop));
+      const ring = Math.abs(r / rTop - 0.55);
+      const cell = Math.sin(th * 7.0);
+      if ((r < 0.18 * rTop) || (ring < 0.14 && cell > 0.62)) c = C.seedDot;
+    } else {
+      const s = rand(), th = rnd(0, TAU);
+      const r = rBot + (rTop - rBot) * Math.pow(s, 0.85);
+      p = [pivot[0] + Math.cos(th) * r, pivot[1] + s * hPod, pivot[2] + Math.sin(th) * r];
+      n = norm([Math.cos(th), -0.35, Math.sin(th)]);
+      c = mix3(C.podBase, C.podTop, s);
+    }
+    const sh = (0.5 + 0.65 * Math.max(0, n[0] * LIGHT[0] + n[1] * LIGHT[1] + n[2] * LIGHT[2])) * rnd(0.86, 1.14);
+    put(PTS, p, c.map(x => Math.min(1, x * sh)), ZERO3, rand(), 0, ZERO3, pivot);
+  }
+
+  const nStam = 84;
+  for (let i = 0; i < nStam; i++) {
+    const az = (i / nStam) * TAU + rnd(-0.04, 0.04);
+    const ca = Math.cos(az), sa = Math.sin(az);
+    const ringR = (0.14 + 0.08 * rand()) * scale;
+    const len = (0.28 + 0.16 * rand()) * scale;
+    const openAngle = rnd(0.18, 0.42);
+    const meta = [az, openAngle, delayBase + rnd(0.0, 0.08)];
+
+    for (let k = 0; k < 48; k++) {
+      const t = rand();
+      const r = ringR + 0.06 * scale * t * t;
+      const y = 0.04 * scale + len * t;
+      const j = 0.005 * scale;
+      const p = [pivot[0] + ca * r + rnd(-j, j), pivot[1] + y + rnd(-j, j), pivot[2] + sa * r + rnd(-j, j)];
+      const c = mix3(C.stamen0, C.stamen1, smooth(0.5, 1.0, t));
+      const sh = rnd(0.85, 1.2);
+      put(PTS, p, c.map(x => Math.min(1, x * sh)), ZERO3, rand(), 0, meta, pivot);
+    }
+    const tipR = ringR + 0.06 * scale, tipY = 0.04 * scale + len;
+    for (let k = 0; k < 22; k++) {
+      const s = rnd(-1, 1), th = rnd(0, TAU), rr = 0.015 * scale * Math.sqrt(1 - s * s);
+      const p = [
+        pivot[0] + ca * tipR + Math.cos(th) * rr,
+        pivot[1] + tipY + s * 0.032 * scale,
+        pivot[2] + sa * tipR + Math.sin(th) * rr,
+      ];
+      put(PTS, p, mix3(C.stamen1, C.cream, rand() * 0.5), ZERO3, rand(), 0, meta, pivot);
+    }
+  }
+}
+
+// Assemble a full layered blooming lotus around `pivot` with clean radial nesting (sepals strictly outside)
+function addLotus(pivot, scale, maxBloomScale = 1.0, delayOffset = 0.0) {
+  const baseAz = rnd(0, TAU);
+  const layers = [
+    { count: 5, L: 0.88, W: 0.30, r0: 0.22, bulge: 0.30, flare:  0.05, cup: 0.34, open: 1.62, delay: 0.00, pts: 3400, hair: 110, sepal: true,  glow: 0.0 },
+    { count: 7, L: 1.08, W: 0.36, r0: 0.18, bulge: 0.26, flare: -0.08, cup: 0.46, open: 1.34, delay: 0.08, pts: 4400, hair: 170, sepal: false, glow: 0.0 },
+    { count: 8, L: 1.04, W: 0.34, r0: 0.15, bulge: 0.22, flare: -0.09, cup: 0.50, open: 1.05, delay: 0.18, pts: 4000, hair: 155, sepal: false, glow: 0.08 },
+    { count: 8, L: 0.96, W: 0.31, r0: 0.12, bulge: 0.18, flare: -0.09, cup: 0.54, open: 0.76, delay: 0.30, pts: 3600, hair: 140, sepal: false, glow: 0.18 },
+    { count: 7, L: 0.84, W: 0.27, r0: 0.095,bulge: 0.14, flare: -0.08, cup: 0.58, open: 0.48, delay: 0.42, pts: 3000, hair: 115, sepal: false, glow: 0.28 },
+    { count: 5, L: 0.70, W: 0.22, r0: 0.075,bulge: 0.10, flare: -0.07, cup: 0.62, open: 0.24, delay: 0.54, pts: 2400, hair: 90,  sepal: false, glow: 0.38 },
+  ];
+
+  layers.forEach((ly, li) => {
+    for (let i = 0; i < ly.count; i++) {
+      const az = baseAz + li * 0.52 + (i / ly.count) * TAU + rnd(-0.08, 0.08);
+      addLotusPetal(pivot, {
+        az,
+        L: ly.L * scale * rnd(0.95, 1.05),
+        W: ly.W * scale * rnd(0.93, 1.07),
+        r0: ly.r0 * scale,
+        bulge: ly.bulge * scale,
+        flare: ly.flare * scale,
+        cup: ly.cup,
+        ruf: rnd(0.06, 0.12),
+        ph: rnd(0, TAU),
+        openAngle: ly.open * maxBloomScale * rnd(0.94, 1.06),
+        delay: clamp(ly.delay + delayOffset + rnd(-0.02, 0.02), 0, 0.85),
+        sepal: ly.sepal,
+        innerGlow: ly.glow,
+      }, Math.round(ly.pts * (scale < 0.7 ? 0.55 : 1)), Math.round(ly.hair * (scale < 0.7 ? 0.5 : 1)));
+    }
+  });
+
+  if (maxBloomScale > 0.5) {
+    addLotusHeart(pivot, scale, clamp(0.40 + delayOffset, 0, 0.85));
+  }
+}
+
+function addStem(a, ctrl, b, rad, nPts = 4600) {
+  for (let i = 0; i < nPts; i++) {
+    const t = rand(), m = 1 - t, th = rnd(0, TAU);
+    const c = [0, 1, 2].map(q => m * m * a[q] + 2 * m * t * ctrl[q] + t * t * b[q]);
+    const n = [Math.cos(th), 0, Math.sin(th)];
+    const p = [c[0] + n[0] * rad, c[1], c[2] + n[2] * rad];
+    const sh = (0.3 + 0.7 * Math.max(0, n[0] * LIGHT[0] + Math.abs(n[2]) * LIGHT[2])) * rnd(0.84, 1.15);
+    const col = mix3(C.stemD, C.stemL, 0.3 + 0.55 * (1 - t));
+    put(PTS, p, [col[0] * sh, col[1] * sh, col[2] * sh], ZERO3, rand(), 0);
+  }
+}
+
+// Broad circular lotus lily pad floating gracefully below the bloom
+function addLilyPad(center, R, tiltX, tiltZ, nPts = 9000) {
+  for (let i = 0; i < nPts; i++) {
+    const r = R * Math.sqrt(rand());
+    const th = rnd(0, TAU);
+    if (Math.abs(((th - 0.8 + Math.PI) % TAU) - Math.PI) < 0.14) continue;
+    const rn = r / R;
+    const ripple = 0.045 * R * Math.sin(th * 9.0) * smooth(0.45, 1.0, rn) + 0.06 * R * rn * rn;
+    const x = Math.cos(th) * r;
+    const z = Math.sin(th) * r;
+    const y = ripple + x * tiltX + z * tiltZ;
+    const p = [center[0] + x, center[1] + y, center[2] + z];
+
+    const vein = Math.pow(0.5 + 0.5 * Math.cos(th * 16.0), 6.0) * (1 - 0.3 * rn);
+    let col = mix3(C.padD, C.padL, 0.25 + 0.55 * rn);
+    col = mix3(col, C.stemL, vein * 0.65);
+    const sh = rnd(0.75, 1.15) * (0.7 + 0.35 * (1 - rn * 0.4));
+    put(PTS, p, col.map(v => Math.min(1, v * sh)), ZERO3, rand(), 0);
+  }
+}
+
+// Rolling midnight sea with concentric ripples & soft lotus reflection beneath the flower
+function addSea(waterY) {
+  const Rmax = 5.4;
+  for (let i = 0; i < 46000; i++) {
+    const rn = Math.pow(rand(), 0.72);
+    const r = 0.06 + rn * Rmax;
+    const th = rnd(0, TAU);
+    const x = Math.cos(th) * r;
+    const z = Math.sin(th) * r - 0.35;
+    const dist = Math.hypot(x, z);
+
+    const fade = 1.0 - smooth(0.45, 1.0, rn);
+    let col = mix3(C.seaMid, C.seaDeep, smooth(0.08, 0.72, rn));
+
+    const refl = Math.exp(-(x * x + (z - 0.05) * (z - 0.05)) / 1.35);
+    col = mix3(col, C.seaPink, refl * 0.42);
+
+    const moonPath = Math.exp(-((x + 0.35) * (x + 0.35)) / (0.9 + 0.35 * dist)) * smooth(-0.6, 2.5, -z);
+    col = mix3(col, C.seaCrest, moonPath * 0.42);
+    if (rand() < 0.03) col = mix3(col, C.seaFoam, 0.65);
+
+    const sh = (0.65 + 0.45 * rand()) * (0.15 + 0.85 * fade);
+    col = [Math.min(1, col[0] * sh), Math.min(1, col[1] * sh), Math.min(1, col[2] * sh)];
+
+    put(PTS, [x, waterY, z], col, ZERO3, rand(), 0, [dist, -1.0, fade], [0, waterY, 0]);
+  }
+
+  for (let ring = 0; ring < 7; ring++) {
+    const baseR = 0.32 + ring * 0.28;
+    const nPts = 420 + ring * 90;
+    for (let i = 0; i < nPts; i++) {
+      const th = (i / nPts) * TAU + rnd(-0.02, 0.02);
+      const r = baseR + rnd(-0.018, 0.018);
+      const x = Math.cos(th) * r;
+      const z = Math.sin(th) * r + 0.02;
+      const fade = (1.0 - ring / 7.5);
+      let col = mix3(C.seaCrest, C.seaFoam, 0.35 * fade);
+      if (ring < 3) col = mix3(col, C.seaPink, 0.28);
+      col = col.map(v => v * (0.45 + 0.45 * fade));
+      put(PTS, [x, waterY + 0.012, z], col, ZERO3, rand(), 0, [r, -1.0, fade], [0, waterY, 0]);
+    }
+  }
+}
+
+function buildScene() {
+  const waterY = -0.92;
+  const mainPivot = [0.0, -0.02, 0.05];
+  const budPivot = [-0.95, -0.32, -0.25];
+
+  addStem(mainPivot, [0.06, -0.65, -0.01], [0.02, -1.35, -0.06], 0.046, 3600);
+  addStem(budPivot, [-0.82, -0.78, -0.25], [-0.52, -1.35, -0.28], 0.032, 2400);
+  addLilyPad([0.42, waterY + 0.05, -0.22], 1.12, 0.04, 0.06, 8500);
+  addSea(waterY);
+
+  addLotus(mainPivot, 1.02, 1.0, 0.0);
+  addLotus(budPivot, 0.56, 0.28, 0.22);
+}
+buildScene();
+
+const VS = `
+attribute vec3 aPos, aCol, aVec, aMeta, aPivot;
+attribute vec2 aSF;
+uniform mat3 uR;
+uniform float uT, uBloom, uF, uAsp, uPs, uAlpha, uBias, uHair;
+varying vec4 vC;
+
+vec3 flow(vec3 p, float t){
+  return vec3(
+    sin(p.y*1.9 + t*0.55) + 0.6*sin(p.z*3.1 + p.x*1.3 + t*0.37),
+    sin(p.x*2.2 + t*0.47 + 1.7) + 0.6*sin(p.z*2.7 - t*0.41 + p.y*0.9),
+    sin(p.x*2.9 + p.y*1.1 + t*0.43) + 0.6*sin(p.y*2.5 - t*0.52));
+}
+
+float smootherstep(float e0, float e1, float x){
+  float t = clamp((x - e0) / (e1 - e0), 0.0, 1.0);
+  return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+}
+
+void main(){
+  float s = aSF.x, tip = aSF.y;
+  float az = aMeta.x, maxAngle = aMeta.y, delay = aMeta.z;
+
+  vec3 p = aPos;
+  vec3 vDir = aVec;
+  vec3 col = aCol;
+
+  if (maxAngle < -0.5) {
+    float dist = az;
+    float fade = delay;
+    float swell = 0.055 * sin(p.x * 1.45 + p.z * 0.65 + uT * 1.05)
+                + 0.040 * cos(p.z * 1.85 - p.x * 0.55 - uT * 0.88)
+                + 0.020 * sin((p.x - p.z) * 2.9 + uT * 1.45);
+    float ripple = 0.024 * sin(dist * 7.5 - uT * 2.2) * exp(-dist * 0.42);
+    float waveH = swell + ripple;
+    p.y += waveH;
+    p.x += 0.022 * cos(p.x * 1.45 + uT * 1.05);
+    p.z += 0.018 * sin(p.z * 1.85 - uT * 0.88);
+    float crest = smoothstep(0.015, 0.095, waveH);
+    float sparkle = pow(max(0.0, sin(uT * 2.6 + s * 80.0)), 6.0) * crest;
+    col += (vec3(0.16, 0.34, 0.48) * crest + vec3(0.42, 0.55, 0.65) * sparkle) * fade;
+  } else {
+    if (maxAngle > 0.0001) {
+      float k = smootherstep(delay, min(1.0, delay + 0.42), uBloom);
+      vec3 rel = p - aPivot;
+      float ca = cos(az), sa = sin(az);
+      float r = rel.x * ca + rel.z * sa;
+      float tTang = -rel.x * sa + rel.z * ca;
+      float y = rel.y;
+
+      float ang = maxAngle * k * (0.86 + 0.22 * clamp(y, 0.0, 1.2));
+      float cA = cos(ang), sA = sin(ang);
+      float nr = r * cA + y * sA;
+      float ny = -r * sA + y * cA;
+      p = aPivot + vec3(ca * nr - sa * tTang, ny, sa * nr + ca * tTang);
+
+      if (tip > 0.5) {
+        float vr = vDir.x * ca + vDir.z * sa;
+        float vt = -vDir.x * sa + vDir.z * ca;
+        float vy = vDir.y;
+        vDir = vec3(ca * (vr * cA + vy * sA) - sa * vt, -vr * sA + vy * cA, sa * (vr * cA + vy * sA) + ca * vt);
+      }
+    }
+
+    p += 0.032 * flow(p, uT);
+    p += 0.009 * flow(p*3.7 + 4.0, uT*1.9);
+    p += 0.0028 * vec3(sin(uT*2.3 + s*90.0), cos(uT*2.9 + s*70.0), sin(uT*1.7 + s*50.0));
+
+    vec3 hv = vDir * uHair * (0.7 + 0.5*sin(uT*1.4 + s*40.0));
+    hv += length(vDir) * 0.38 * vec3(sin(uT*2.1 + s*61.0), cos(uT*1.7 + s*47.0), sin(uT*1.3 + s*29.0));
+    p += tip * hv;
+  }
+
+  vec3 q = uR * p;
+  float w = 6.0 - q.z;
+  gl_Position = vec4(q.x*uF/uAsp, (q.y + 0.14)*uF, (-q.z*0.15 - uBias)*w, w);
+  gl_PointSize = uPs * 6.0 / w;
+  vC = vec4(col, uAlpha * (1.0 - 0.45*tip));
+}`;
+
+const FS = `precision mediump float; varying vec4 vC; void main(){ gl_FragColor = vC; }`;
+function sh(type, src) {
+  const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+const prog = gl.createProgram();
+gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS));
+gl.linkProgram(prog); gl.useProgram(prog);
+const loc = {}; for (const n of ['aPos', 'aCol', 'aVec', 'aSF', 'aMeta', 'aPivot']) loc[n] = gl.getAttribLocation(prog, n);
+const U = {}; for (const n of ['uR', 'uT', 'uBloom', 'uF', 'uAsp', 'uPs', 'uAlpha', 'uBias', 'uHair']) U[n] = gl.getUniformLocation(prog, n);
+
+function buf(arr) {
+  const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(arr), gl.STATIC_DRAW);
+  return { b, n: arr.length / 17 };
+}
+const B = { pts: buf(PTS), hair: buf(HAIR) };
+function bind(o) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, o.b); const S = 68;
+  gl.enableVertexAttribArray(loc.aPos);   gl.vertexAttribPointer(loc.aPos,   3, gl.FLOAT, false, S, 0);
+  gl.enableVertexAttribArray(loc.aCol);   gl.vertexAttribPointer(loc.aCol,   3, gl.FLOAT, false, S, 12);
+  gl.enableVertexAttribArray(loc.aVec);   gl.vertexAttribPointer(loc.aVec,   3, gl.FLOAT, false, S, 24);
+  gl.enableVertexAttribArray(loc.aSF);    gl.vertexAttribPointer(loc.aSF,    2, gl.FLOAT, false, S, 36);
+  gl.enableVertexAttribArray(loc.aMeta);  gl.vertexAttribPointer(loc.aMeta,  3, gl.FLOAT, false, S, 44);
+  gl.enableVertexAttribArray(loc.aPivot); gl.vertexAttribPointer(loc.aPivot, 3, gl.FLOAT, false, S, 56);
+}
+
+let W, H, DPR;
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = innerWidth; H = innerHeight; cv.width = W * DPR; cv.height = H * DPR;
+  gl.viewport(0, 0, cv.width, cv.height);
+}
+addEventListener('resize', resize); resize();
+
+const mouse = { x: 0, y: 0, tx: 0, ty: 0 };
+addEventListener('pointermove', e => { mouse.tx = e.clientX / W * 2 - 1; mouse.ty = e.clientY / H * 2 - 1; });
+let paused = false, t = 0, bloomT = 0, last = performance.now();
+addEventListener('keydown', e => {
+  if (e.key === ' ') { paused = !paused; e.preventDefault(); }
+  if (e.key === 'r' || e.key === 'R') { bloomT = 0; }
+});
+addEventListener('dblclick', () => { bloomT = 0; });
+
+function bloomProgress(time) {
+  const cycle = 18.0;
+  const p = (time % cycle) / cycle;
+  if (p < 0.45) return smooth(0.02, 0.45, p);
+  if (p < 0.76) return 1.0;
+  if (p < 0.94) return 1.0 - smooth(0.76, 0.94, p);
+  return 0.0;
+}
+
+function frameLoop(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  if (!paused) { t += dt; bloomT += dt; }
+  mouse.x += (mouse.tx - mouse.x) * 0.05; mouse.y += (mouse.ty - mouse.y) * 0.05;
+
+  const bloom = bloomProgress(bloomT);
+  const ay = Math.sin(t * 0.22) * 0.16 + mouse.x * 0.40;
+  const ax = 0.24 + 0.14 * bloom + Math.sin(t * 0.16 + 1) * 0.04 + mouse.y * 0.22;
+  const cy = Math.cos(ay), sy = Math.sin(ay), cx = Math.cos(ax), sx = Math.sin(ax);
+  const R = [cy, sx * sy, -cx * sy, 0, cx, sx, sy, -sx * cy, cx * cy];
+  const asp = cv.width / cv.height;
+
+  gl.depthMask(true);
+  gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL);
+  gl.uniformMatrix3fv(U.uR, false, R);
+  gl.uniform1f(U.uT, t);
+  gl.uniform1f(U.uBloom, bloom);
+  gl.uniform1f(U.uAsp, asp);
+  gl.uniform1f(U.uF, Math.min(6 / 2.25, 6 * asp / 2.2));
+  gl.uniform1f(U.uPs, Math.max(1.6, Math.min(cv.height, cv.width * 1.2) / 900 * 2.5));
+  gl.uniform1f(U.uHair, 1.0 + 0.45 * Math.sin(t * 0.55));
+
+  gl.disable(gl.BLEND); gl.depthMask(true);
+  gl.uniform1f(U.uAlpha, 1); gl.uniform1f(U.uBias, 0);
+  bind(B.pts); gl.drawArrays(gl.POINTS, 0, B.pts.n);
+
+  gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false);
+  gl.uniform1f(U.uAlpha, 0.65); gl.uniform1f(U.uBias, 0.004);
+  bind(B.hair); gl.drawArrays(gl.LINES, 0, B.hair.n);
+  requestAnimationFrame(frameLoop);
+}
+requestAnimationFrame(frameLoop);
+</script>
+</body>
+</html>
